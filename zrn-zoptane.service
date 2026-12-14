@@ -1,0 +1,20 @@
+[Unit]
+Description=Zoptane: keep chosen apps locked in RAM
+Documentation=https://github.com/z3r0n3br4instorm/zrn-zoptane
+ConditionPathExists=%h/.config/zoptane/zop.conf
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/zrn-zoptane daemon
+ExecReload=/bin/kill -HUP $MAINPID
+LimitMEMLOCK=infinity
+Nice=10
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7
+# If RAM runs out, the kernel kills Zoptane first: that frees its locked pages.
+OOMScoreAdjust=500
+Restart=on-failure
+RestartSec=10min
+
+[Install]
+WantedBy=default.target

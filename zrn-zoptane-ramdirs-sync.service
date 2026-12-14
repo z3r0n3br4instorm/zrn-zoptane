@@ -1,0 +1,10 @@
+[Unit]
+Description=Zoptane: copy RAM folders back to disk
+Requisite=zrn-zoptane-ramdirs.service
+After=zrn-zoptane-ramdirs.service
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/zrn-zoptane ramdirs sync
+Nice=19
+IOSchedulingClass=idle

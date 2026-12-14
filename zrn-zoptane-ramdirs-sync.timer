@@ -1,0 +1,9 @@
+[Unit]
+Description=Zoptane: copy RAM folders back to disk every 10 min
+
+[Timer]
+OnActiveSec=10min
+OnUnitActiveSec=10min
+
+[Install]
+WantedBy=timers.target

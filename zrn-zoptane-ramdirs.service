@@ -1,0 +1,16 @@
+[Unit]
+Description=Zoptane: keep write-heavy app folders (DMS) in RAM
+Documentation=https://github.com/z3r0n3br4instorm/zrn-zoptane
+# Must be in place before DMS opens its databases, and removed after it exits.
+Before=dms.service graphical-session-pre.target
+ConditionPathExists=%h/.config/zoptane/zop.conf
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=%h/.local/bin/zrn-zoptane ramdirs start
+ExecStop=%h/.local/bin/zrn-zoptane ramdirs stop
+TimeoutStopSec=5min
+
+[Install]
+WantedBy=default.target

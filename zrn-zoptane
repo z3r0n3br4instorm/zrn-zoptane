@@ -1,0 +1,682 @@
+#!/usr/bin/env python3
+"""zrn-zoptane: keep chosen applications resident in RAM.
+
+Zoptane reads ~/.config/zoptane/zop.conf and works out every file each listed
+application needs:
+  * the files of the pacman package that owns the app's command,
+  * every shared library those programs link (ldd closure),
+  * the system files the running app was seen mapping or holding open
+    ("learned": GPU drivers, fonts, icons and other dlopen()ed parts).
+It maps those files and mlock()s them, so the kernel can never evict them.
+Launching the app, or any of its parts, then never waits for the SSD.
+
+Commands:
+  zrn-zoptane daemon         run the locker (the systemd user unit runs this)
+  zrn-zoptane status         show what is locked, per app
+  zrn-zoptane resolve [APP]  dry run: list the files an app would lock
+  zrn-zoptane reload         re-read zop.conf and rescan now
+  zrn-zoptane ramdirs start|sync|stop|status
+                             keep [ramdirs] folders in RAM (tmpfs), copied
+                             back to disk by sync, so apps that keep writing
+                             (DMS) never block on the SSD
+
+ramdirs: each folder in [ramdirs] paths moves to <folder>.zoptane-disk; the
+folder becomes a symlink to a copy under $XDG_RUNTIME_DIR/zoptane/ram. "sync"
+copies RAM back to the disk copy (run by a timer); "stop" syncs and puts the
+real folder back. A crash loses at most one sync interval of changes.
+"""
+
+import argparse
+import configparser
+import ctypes
+import ctypes.util
+import fnmatch
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HOME = Path.home()
+CONF = Path(os.environ.get("XDG_CONFIG_HOME", HOME / ".config")) / "zoptane" / "zop.conf"
+STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", HOME / ".local" / "state")) / "zoptane"
+LEARN_DIR = STATE_DIR / "learned"
+STATUS = STATE_DIR / "status.json"
+PACMAN_DB = Path("/var/lib/pacman/local")
+PACMAN_LOCK = Path("/var/lib/pacman/db.lck")
+UNIT = "zrn-zoptane.service"
+
+# Package files nobody reads at run time.
+DEFAULT_EXCLUDE = [
+    "/usr/share/doc/*", "/usr/share/man/*", "/usr/share/info/*",
+    "/usr/share/licenses/*", "/usr/share/locale/*", "/usr/include/*",
+    "/usr/lib/pkgconfig/*", "/usr/share/pkgconfig/*", "*.a", "*.h",
+]
+# Learned files must live under one of these: system files only, never user data.
+LEARN_ROOTS = ("/usr/", "/opt/", "/etc/", "/var/cache/fontconfig/")
+LOCALE_PAK = re.compile(r"/locales/([^/]+?)\.pak(\.info)?$")
+LDD_LINE = re.compile(r"(/\S+) \(0x[0-9a-f]+\)")
+
+PAGE = os.sysconf("SC_PAGE_SIZE")
+LEARN_EVERY = 60  # seconds between cheap learn passes
+
+# ---------------------------------------------------------------- libc ------
+
+_libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+_libc.mmap.restype = ctypes.c_void_p
+_libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int,
+                       ctypes.c_int, ctypes.c_int, ctypes.c_long]
+_libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+_libc.mlock.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+PROT_READ, MAP_SHARED = 1, 1
+MAP_FAILED = ctypes.c_void_p(-1).value
+
+
+def log(msg):
+    print(msg, file=sys.stderr, flush=True)
+
+
+# -------------------------------------------------------------- config ------
+
+def parse_size(text):
+    text = text.strip().upper().rstrip("B")
+    mult = {"K": 1 << 10, "M": 1 << 20, "G": 1 << 30}.get(text[-1:], 1)
+    return int(float(text.rstrip("KMG") or 0) * mult)
+
+
+def parse_duration(text):
+    text = text.strip().lower()
+    mult = {"s": 1, "m": 60, "h": 3600}.get(text[-1:], 1)
+    return max(60, int(float(text.rstrip("smh")) * mult))
+
+
+def lines(value):
+    return [l.strip() for l in (value or "").splitlines() if l.strip()]
+
+
+class App:
+    def __init__(self, name, sec):
+        self.name = name
+        self.command = sec.get("command", name).strip()
+        self.packages = (sec.get("package") or "").split()
+        self.extra = lines(sec.get("extra"))
+        self.exclude = lines(sec.get("exclude"))
+        self.learn = sec.getboolean("learn", fallback=True)
+
+
+class Config:
+    def __init__(self, path=CONF):
+        cp = configparser.ConfigParser(interpolation=None, allow_no_value=True,
+                                       default_section="__none__")
+        cp.optionxform = str.lower
+        if not path.exists():
+            raise SystemExit(f"zoptane: no config at {path}")
+        cp.read(path)
+        main = cp["zoptane"] if cp.has_section("zoptane") else {}
+        self.max_memory = parse_size(main.get("max_memory", "1536M"))
+        self.keep_free = parse_size(main.get("keep_free", "2G"))
+        self.rescan = parse_duration(main.get("rescan", "10m"))
+        self.locales = set((main.get("locales") or "en-US").replace(",", " ").split())
+        self.exclude = DEFAULT_EXCLUDE + lines(main.get("exclude"))
+        self.apps = [App(n, cp[n]) for n in cp.sections()
+                     if n not in ("zoptane", "ramdirs")]
+
+
+# ------------------------------------------------------------- resolve ------
+
+def run(cmd):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=120).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def is_elf(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read(4) == b"\x7fELF"
+    except OSError:
+        return False
+
+
+_ldd_cache = {}
+
+
+def ldd_closure(elfs):
+    """Shared libraries of the given ELF files (ldd already follows the full tree)."""
+    out, todo = set(), []
+    for p in elfs:
+        try:
+            key = (p, os.stat(p).st_mtime_ns)
+        except OSError:
+            continue
+        if key in _ldd_cache:
+            out |= _ldd_cache[key]
+        else:
+            todo.append(key)
+    for i in range(0, len(todo), 40):
+        chunk = todo[i:i + 40]
+        text = run(["ldd"] + [k[0] for k in chunk])
+        # With several files, ldd prints "path:" before each file's block.
+        blocks, cur = {}, None
+        for line in text.splitlines():
+            if not line.startswith(("\t", " ")) and line.endswith(":"):
+                cur = line[:-1]
+                blocks[cur] = set()
+            elif cur is None and len(chunk) == 1:
+                cur = chunk[0][0]
+                blocks[cur] = set()
+            if cur is not None:
+                m = LDD_LINE.search(line)
+                if m:
+                    blocks[cur].add(os.path.realpath(m.group(1)))
+        for key in chunk:
+            libs = blocks.get(key[0], set())
+            _ldd_cache[key] = libs
+            out |= libs
+    return out
+
+
+def owner_packages(path):
+    return run(["pacman", "-Qqo", path]).split()
+
+
+def package_files(pkgs):
+    return [p for p in run(["pacman", "-Qlq", *pkgs]).splitlines()
+            if p and not p.endswith("/")] if pkgs else []
+
+
+def command_path(cmd):
+    found = shutil.which(cmd) if "/" not in cmd else (cmd if os.path.exists(cmd) else None)
+    return os.path.realpath(found) if found else None
+
+
+def expand(pattern):
+    """A path, a glob, or a directory (taken recursively)."""
+    from glob import glob
+    pattern = os.path.expanduser(pattern)
+    for p in glob(pattern, recursive=True) or []:
+        if os.path.isdir(p):
+            for root, _, files in os.walk(p):
+                yield from (os.path.join(root, f) for f in files)
+        else:
+            yield p
+
+
+def learned_file(app):
+    return LEARN_DIR / f"{app.name}.list"
+
+
+def read_learned(app):
+    try:
+        return learned_file(app).read_text().split("\n")
+    except OSError:
+        return []
+
+
+class Resolved:
+    def __init__(self, app, files, elfs, missing_cmd):
+        self.app, self.files, self.elfs, self.missing_cmd = app, files, elfs, missing_cmd
+
+
+def resolve(app, cfg):
+    """Ordered, de-duplicated list of real files to lock for one app."""
+    cmd = command_path(app.command)
+    pkgs = app.packages or (owner_packages(cmd) if cmd else [])
+    pfiles = package_files(pkgs)
+    if cmd and cmd not in pfiles:
+        pfiles.insert(0, cmd)
+    excl = cfg.exclude + app.exclude
+
+    def wanted(p):
+        if any(fnmatch.fnmatch(p, g) for g in excl):
+            return False
+        m = LOCALE_PAK.search(p)
+        return not (m and m.group(1) not in cfg.locales)
+
+    pfiles = [p for p in pfiles if wanted(p)]
+    elfs = [p for p in pfiles if is_elf(p)]
+    # Order = load order: programs, their libraries, the rest, learned extras.
+    order = [cmd] if cmd else []
+    order += elfs + sorted(ldd_closure(elfs)) + pfiles
+    order += [p for e in app.extra for p in expand(e)]
+    if app.learn:
+        order += read_learned(app)
+    seen, files = set(), []
+    for p in order:
+        if not p:
+            continue
+        real = os.path.realpath(p)
+        if real in seen or not wanted(real) or not os.path.isfile(real):
+            continue
+        seen.add(real)
+        files.append(real)
+    return Resolved(app, files, {os.path.realpath(e) for e in elfs} | ({cmd} if cmd else set()),
+                    cmd is None)
+
+
+# --------------------------------------------------------------- learn ------
+
+def learn(resolved):
+    """Record system files that running instances of each app map or hold open.
+
+    Returns True when any app's learned list grew.
+    """
+    by_exe = {}
+    for r in resolved:
+        if r.app.learn:
+            for e in r.elfs:
+                by_exe.setdefault(e, r.app)
+    found = {}
+    uid = os.getuid()
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        base = f"/proc/{pid}"
+        try:
+            if os.stat(base).st_uid != uid:
+                continue
+            exe = os.readlink(base + "/exe")
+        except OSError:
+            continue
+        app = by_exe.get(exe.removesuffix(" (deleted)"))
+        if not app:
+            continue
+        paths = found.setdefault(app.name, set())
+        try:
+            with open(base + "/maps") as f:
+                for line in f:
+                    parts = line.split(None, 5)
+                    if len(parts) == 6:
+                        paths.add(parts[5].rstrip("\n"))
+        except OSError:
+            pass
+        try:
+            for fd in os.listdir(base + "/fd"):
+                try:
+                    paths.add(os.readlink(f"{base}/fd/{fd}"))
+                except OSError:
+                    pass
+        except OSError:
+            pass
+    grew = False
+    for r in resolved:
+        new = {p for p in found.get(r.app.name, ())
+               if p.startswith(LEARN_ROOTS) and not p.endswith(" (deleted)")
+               and os.path.isfile(p)}
+        if not new:
+            continue
+        old = set(filter(None, read_learned(r.app)))
+        if new - old:
+            LEARN_DIR.mkdir(parents=True, exist_ok=True)
+            learned_file(r.app).write_text("\n".join(sorted(old | new)) + "\n")
+            log(f"learn: {r.app.name}: +{len(new - old)} files")
+            grew = True
+    return grew
+
+
+# ----------------------------------------------------------------- pin ------
+
+class Pin:
+    __slots__ = ("addr", "size", "key", "locked")
+
+    def __init__(self, addr, size, key, locked):
+        self.addr, self.size, self.key, self.locked = addr, size, key, locked
+
+    def release(self):
+        _libc.munmap(self.addr, self.size)
+
+
+def file_key(st):
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def pin_file(path, st):
+    """mmap a file read-only and mlock it. Returns (Pin|None, error|None)."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+    except OSError as e:
+        return None, f"open: {e.strerror}"
+    try:
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_WILLNEED)
+        addr = _libc.mmap(None, st.st_size, PROT_READ, MAP_SHARED, fd, 0)
+        if addr in (None, MAP_FAILED):
+            return None, f"mmap: {os.strerror(ctypes.get_errno())}"
+    finally:
+        os.close(fd)
+    if _libc.mlock(addr, st.st_size) != 0:
+        err = os.strerror(ctypes.get_errno())
+        _libc.munmap(addr, st.st_size)
+        return None, f"mlock: {err}"
+    return Pin(addr, st.st_size, file_key(st), True), None
+
+
+def mem_available():
+    with open("/proc/meminfo") as f:
+        for line in f:
+            if line.startswith("MemAvailable:"):
+                return int(line.split()[1]) * 1024
+    return 0
+
+
+def pages(n):
+    return -(-n // PAGE) * PAGE
+
+
+class Locker:
+    def __init__(self):
+        self.pins = {}  # path -> Pin
+
+    def reconcile(self, resolved, cfg):
+        """Make the locked set match `resolved`, in priority order, within budget."""
+        report, keep, budget = [], {}, 0
+        for r in resolved:
+            row = {"app": r.app.name, "files": 0, "bytes": 0, "shared": 0,
+                   "over_budget": 0, "failed": 0, "learned": len(list(filter(None, read_learned(r.app)))),
+                   "missing_command": r.missing_cmd}
+            for path in r.files:
+                if path in keep:
+                    row["shared"] += 1
+                    continue
+                try:
+                    st = os.stat(path)
+                except OSError:
+                    continue
+                if st.st_size == 0:
+                    continue
+                cost = pages(st.st_size)
+                old = self.pins.get(path)
+                if old and old.key == file_key(st):
+                    if cfg.max_memory and budget + cost > cfg.max_memory:
+                        row["over_budget"] += 1
+                        continue
+                    keep[path] = old
+                else:
+                    if cfg.max_memory and budget + cost > cfg.max_memory:
+                        row["over_budget"] += 1
+                        continue
+                    if mem_available() - cost < cfg.keep_free:
+                        row["over_budget"] += 1
+                        continue
+                    pin, err = pin_file(path, st)
+                    if not pin:
+                        row["failed"] += 1
+                        log(f"fail: {path}: {err}")
+                        continue
+                    keep[path] = pin
+                budget += cost
+                row["files"] += 1
+                row["bytes"] += cost
+            report.append(row)
+        for path, pin in self.pins.items():
+            if keep.get(path) is not pin:
+                pin.release()
+        self.pins = keep
+        return report, budget
+
+
+def vm_locked():
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmLck:"):
+                    return int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    return 0
+
+
+def pacman_stamp():
+    try:
+        return PACMAN_DB.stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+# -------------------------------------------------------------- daemon ------
+
+def daemon():
+    flags = {"reload": False, "stop": False}
+    r_fd, w_fd = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+    signal.set_wakeup_fd(w_fd)
+    signal.signal(signal.SIGHUP, lambda *_: flags.__setitem__("reload", True))
+    signal.signal(signal.SIGTERM, lambda *_: flags.__setitem__("stop", True))
+    signal.signal(signal.SIGINT, lambda *_: flags.__setitem__("stop", True))
+
+    locker = Locker()
+    cfg, resolved = None, []
+    next_scan, next_learn = 0.0, 0.0
+    stamp = pacman_stamp()
+    log(f"zoptane: started, config {CONF}")
+
+    while not flags["stop"]:
+        now = time.monotonic()
+        new_stamp = pacman_stamp()
+        if new_stamp != stamp and not PACMAN_LOCK.exists():
+            stamp = new_stamp
+            log("zoptane: packages changed, rescanning")
+            next_scan = 0
+        if flags["reload"]:
+            flags["reload"] = False
+            log("zoptane: reload")
+            next_scan = 0
+
+        if now >= next_scan:
+            try:
+                cfg = Config()
+            except SystemExit as e:
+                log(str(e))
+                cfg = cfg or None
+            if cfg:
+                t0 = time.monotonic()
+                resolved = [resolve(a, cfg) for a in cfg.apps]
+                learn(resolved)
+                resolved = [resolve(a, cfg) for a in cfg.apps]
+                report, total = locker.reconcile(resolved, cfg)
+                write_status(cfg, report, total, time.monotonic() - t0)
+                log(f"zoptane: {len(locker.pins)} files, {total / 2**20:.0f} MiB locked "
+                    f"({time.monotonic() - t0:.1f}s)")
+                next_scan = now + cfg.rescan
+                next_learn = now + LEARN_EVERY
+        elif cfg and now >= next_learn:
+            next_learn = now + LEARN_EVERY
+            if learn(resolved):
+                resolved = [resolve(a, cfg) for a in cfg.apps]
+                report, total = locker.reconcile(resolved, cfg)
+                write_status(cfg, report, total, 0)
+
+        wait = max(1.0, min(next_scan, next_learn) - time.monotonic()) if cfg else 60
+        try:
+            select.select([r_fd], [], [], wait)
+            while os.read(r_fd, 64):
+                pass
+        except (BlockingIOError, InterruptedError):
+            pass
+    log("zoptane: stopping, releasing locks")
+
+
+def write_status(cfg, report, total, secs):
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    data = {"pid": os.getpid(), "time": int(time.time()), "scan_seconds": round(secs, 1),
+            "locked_bytes": total, "vm_locked": vm_locked(),
+            "max_memory": cfg.max_memory, "keep_free": cfg.keep_free, "apps": report}
+    tmp = STATUS.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=1))
+    tmp.replace(STATUS)
+
+
+# ------------------------------------------------------------------ cli ------
+
+def mib(n):
+    return f"{n / 2**20:7.1f} MiB"
+
+
+def cmd_status(_):
+    active = run(["systemctl", "--user", "is-active", UNIT]).strip() or "unknown"
+    print(f"service   {UNIT}: {active}")
+    try:
+        data = json.loads(STATUS.read_text())
+    except (OSError, ValueError):
+        print("no status yet (daemon has not finished a scan)")
+        return 1
+    alive = os.path.exists(f"/proc/{data['pid']}")
+    lck = 0
+    if alive:
+        try:
+            with open(f"/proc/{data['pid']}/status") as f:
+                lck = next((int(l.split()[1]) * 1024 for l in f if l.startswith("VmLck:")), 0)
+        except OSError:
+            pass
+    print(f"locked    {mib(data['locked_bytes']).strip()} of {mib(data['max_memory']).strip()} cap"
+          f"   (kernel VmLck: {mib(lck).strip() if alive else 'daemon not running'})")
+    print(f"scanned   {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(data['time']))}")
+    print()
+    print(f"{'app':<18}{'files':>7}{'locked':>14}{'shared':>8}{'learned':>9}{'skipped':>9}{'failed':>8}")
+    for a in data["apps"]:
+        note = "  command not found" if a["missing_command"] else ""
+        print(f"{a['app']:<18}{a['files']:>7}{mib(a['bytes']):>14}{a['shared']:>8}"
+              f"{a['learned']:>9}{a['over_budget']:>9}{a['failed']:>8}{note}")
+    return 0
+
+
+def cmd_resolve(args):
+    cfg = Config()
+    apps = [a for a in cfg.apps if not args.app or a.name == args.app]
+    if not apps:
+        raise SystemExit(f"zoptane: no app [{args.app}] in {CONF}")
+    for a in apps:
+        r = resolve(a, cfg)
+        total = 0
+        for p in r.files:
+            size = pages(os.path.getsize(p))
+            total += size
+            if args.app:
+                print(f"{size / 2**20:9.2f} MiB  {p}")
+        print(f"{a.name}: {len(r.files)} files, {total / 2**20:.0f} MiB"
+              + ("  (command not found)" if r.missing_cmd else ""))
+    return 0
+
+
+def cmd_reload(_):
+    return subprocess.call(["systemctl", "--user", "reload", UNIT])
+
+
+# ------------------------------------------------------------- ramdirs ------
+
+RUNTIME = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
+RAM_ROOT = RUNTIME / "zoptane" / "ram"
+DISK_SUFFIX = ".zoptane-disk"
+
+
+def ramdir_paths():
+    cp = configparser.ConfigParser(interpolation=None, allow_no_value=True,
+                                   default_section="__none__")
+    cp.read(CONF)
+    if not cp.has_section("ramdirs"):
+        return []
+    return [Path(os.path.expanduser(p)) for p in lines(cp["ramdirs"].get("paths"))]
+
+
+def ram_of(path):
+    return RAM_ROOT / str(path.relative_to(HOME) if path.is_relative_to(HOME) else path).replace("/", "%")
+
+
+def copy_tree(src, dst):
+    """Make dst an exact copy of src (rsync, per-file atomic)."""
+    dst.mkdir(parents=True, exist_ok=True)
+    rc = subprocess.call(["rsync", "-a", "--delete", f"{src}/", f"{dst}/"])
+    if rc not in (0, 24):  # 24 = files vanished during the copy: fine
+        raise RuntimeError(f"rsync {src} -> {dst} failed ({rc})")
+
+
+def ramdir_start(path):
+    ram, disk = ram_of(path), Path(str(path) + DISK_SUFFIX)
+    if path.is_symlink():
+        if Path(os.readlink(path)) != ram:
+            log(f"ramdirs: {path} is a foreign symlink, skipped")
+            return
+        if not ram.exists():  # reboot or crash: RAM copy is gone, refill it
+            copy_tree(disk, ram)
+            log(f"ramdirs: {path}: restored RAM copy from disk")
+        return
+    if path.exists() and not path.is_dir():
+        log(f"ramdirs: {path} is not a folder, skipped")
+        return
+    if disk.exists():
+        log(f"ramdirs: {disk} already exists, skipped {path} (resolve by hand)")
+        return
+    if path.exists():
+        copy_tree(path, ram)
+        path.rename(disk)
+    else:
+        disk.mkdir(parents=True)
+        ram.mkdir(parents=True, exist_ok=True)
+    path.symlink_to(ram)
+    log(f"ramdirs: {path} -> {ram}")
+
+
+def ramdir_sync(path):
+    ram, disk = ram_of(path), Path(str(path) + DISK_SUFFIX)
+    if path.is_symlink() and Path(os.readlink(path)) == ram and ram.is_dir():
+        copy_tree(ram, disk)
+
+
+def ramdir_stop(path):
+    ram, disk = ram_of(path), Path(str(path) + DISK_SUFFIX)
+    if not (path.is_symlink() and Path(os.readlink(path)) == ram):
+        return
+    if ram.is_dir():
+        copy_tree(ram, disk)
+    path.unlink()
+    disk.rename(path)
+    shutil.rmtree(ram, ignore_errors=True)
+    log(f"ramdirs: {path} back on disk")
+
+
+def cmd_ramdirs(args):
+    paths = ramdir_paths()
+    act = {"start": ramdir_start, "sync": ramdir_sync, "stop": ramdir_stop}.get(args.action)
+    if act:
+        RAM_ROOT.mkdir(parents=True, exist_ok=True, mode=0o700)
+        rc = 0
+        for p in paths:
+            try:
+                act(p)
+            except (OSError, RuntimeError) as e:
+                log(f"ramdirs: {p}: {e}")
+                rc = 1
+        return rc
+    for p in paths:
+        ram = ram_of(p)
+        on = p.is_symlink() and Path(os.readlink(p)) == ram
+        size = sum(f.stat().st_size for f in ram.rglob("*") if f.is_file()) if on and ram.exists() else 0
+        print(f"{'RAM ' if on else 'disk'}  {size / 2**20:6.1f} MiB  {p}")
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="zrn-zoptane", description="Keep chosen apps resident in RAM.")
+    sub = ap.add_subparsers(dest="cmd")
+    sub.add_parser("daemon", help="run the locker")
+    sub.add_parser("status", help="show what is locked")
+    rp = sub.add_parser("resolve", help="dry run: list files per app")
+    rp.add_argument("app", nargs="?")
+    sub.add_parser("reload", help="re-read zop.conf and rescan")
+    rd = sub.add_parser("ramdirs", help="keep [ramdirs] folders in RAM")
+    rd.add_argument("action", choices=["start", "sync", "stop", "status"])
+    args = ap.parse_args()
+    if args.cmd == "daemon":
+        daemon()
+        return 0
+    return {"status": cmd_status, "resolve": cmd_resolve, "reload": cmd_reload,
+            "ramdirs": cmd_ramdirs}.get(
+        args.cmd, lambda _: ap.print_help() or 0)(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
